@@ -2,7 +2,7 @@ import os
 from wsi_graph import WSIHexGraph
 
 def main():
-    wsi_path = "/Volumes/T7 - APFS/Loménie_Download/One_By_One/IA NICE ADK_ 216 G_M_10_131031.svs"
+    wsi_path = os.path.join(os.path.dirname(__file__), "../DATA/IA NICE ADK_ 216 G_M_10_131031.svs")
     
     if not os.path.exists(wsi_path):
         print(f"Error: WSI file not found at {wsi_path}")

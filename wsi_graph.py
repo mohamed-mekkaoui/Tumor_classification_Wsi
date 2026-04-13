@@ -1,9 +1,9 @@
 import openslide
 import numpy as np
 import networkx as nx
-from PIL import Image
 import random
-import math
+import geopandas as gpd
+from shapely.geometry import Point
 
 class WSIHexGraph:
     def __init__(self, wsi_path, patch_size=224, white_threshold=220, white_ratio=0.5, start_col=0, start_row=0, max_cols=None, max_rows=None):
@@ -31,23 +31,6 @@ class WSIHexGraph:
         # Allows instant mapping from grid index -> graph Node id
         self.grid_nodes = {}
     
-    def _is_valid_patch(self, img_array):
-        """
-        Evaluates a patch based on a pure RGB threshold to filter out whitespace (>50% white).
-        img_array: (patch_size, patch_size, 3) numpy array RGB
-        Returns True if the patch is NOT largely white
-        """
-        # Using standard RGB to luminance (grayscale) weights
-        # shape is (H, W)
-        gray = np.dot(img_array[...,:3], [0.2989, 0.5870, 0.1140])
-        
-        # Count white pixels
-        white_pixels = np.sum(gray > self.white_threshold)
-        total_pixels = self.patch_size * self.patch_size
-        
-        if (white_pixels / total_pixels) > self.white_ratio:
-            return False
-        return True
 
     def _get_neighbors(self, c, r):
         """
@@ -82,13 +65,31 @@ class WSIHexGraph:
         
         node_id = 0
         
-        # 1. Build Nodes efficiently using a downsampled thumbnail mask
+        # 1. Build Nodes efficiently using a downsampled region of interest mask
         print("Generating low-res tissue mask to accelerate patch filtering...")
         downsample_factor = 32
-        thumb_width = self.width // downsample_factor
-        thumb_height = self.height // downsample_factor
-        thumbnail = self.slide.get_thumbnail((thumb_width, thumb_height)).convert("RGB")
-        thumb_array = np.array(thumbnail)
+        # Use the slide's built-in pyramid level (pre-computed in SVS)
+        best_level = self.slide.get_best_level_for_downsample(downsample_factor)
+        actual_downsample = self.slide.level_downsamples[best_level]
+
+        # Only read the region of interest (our cols/rows window), not the whole slide
+        roi_x0 = self.start_col * self.patch_size
+        roi_y0 = self.start_row * self.patch_size
+        roi_w  = self.cols * self.patch_size
+        roi_h  = self.rows * self.patch_size + self.half_patch  # +half_patch for odd-col shift
+
+        # Clamp to slide bounds
+        roi_w = min(roi_w, self.width  - roi_x0)
+        roi_h = min(roi_h, self.height - roi_y0)
+
+        thumb_w = max(1, int(roi_w / actual_downsample))
+        thumb_h = max(1, int(roi_h / actual_downsample))
+
+        print(f"Using pyramid level {best_level} (downsample x{actual_downsample:.0f}), ROI thumb: {thumb_w}x{thumb_h}")
+        region = self.slide.read_region((roi_x0, roi_y0), best_level, (thumb_w, thumb_h)).convert("RGB")
+        thumb_array = np.array(region)
+        # thumb_width/thumb_height used only for clamping below
+        thumb_width, thumb_height = thumb_w, thumb_h
         
         # Calculate grayscale mask on the thumbnail
         gray_thumb = np.dot(thumb_array[...,:3], [0.2989, 0.5870, 0.1140])
@@ -110,11 +111,11 @@ class WSIHexGraph:
                     continue
                 
                 # Fast Check: Check corresponding region in the thumbnail mask
-                # Map patch bounding box to thumbnail coordinates
-                thumb_x1 = int(x / downsample_factor)
-                thumb_y1 = int(y / downsample_factor)
-                thumb_x2 = int((x + self.patch_size) / downsample_factor)
-                thumb_y2 = int((y + self.patch_size) / downsample_factor)
+                # Map patch bounding box to thumbnail coordinates (relative to ROI origin)
+                thumb_x1 = int((x - roi_x0) / actual_downsample)
+                thumb_y1 = int((y - roi_y0) / actual_downsample)
+                thumb_x2 = int((x - roi_x0 + self.patch_size) / actual_downsample)
+                thumb_y2 = int((y - roi_y0 + self.patch_size) / actual_downsample)
                 
                 # Ensure within thumb bounds
                 thumb_x2 = min(thumb_x2, thumb_width)
@@ -188,7 +189,6 @@ class WSIHexGraph:
         """
         Loads the JSON annotation files into a fast spatial r-tree index via GeoPandas.
         """
-        import geopandas as gpd
         print(f"Loading annotations from {geojson_path}")
         self.gdf = gpd.read_file(geojson_path)
 
@@ -197,8 +197,6 @@ class WSIHexGraph:
         Calculates the point-in-polygon intersection for all nodes and their centers.
         Assigns the relevant JSON classification class to the graph node.
         """
-        import geopandas as gpd
-        from shapely.geometry import Point
         
         if not hasattr(self, 'gdf'):
             print("Error: No annotations loaded. Call load_annotations() first.")
@@ -326,4 +324,105 @@ class WSIHexGraph:
             previous_node = current_node
             current_node = next_node
             
+        return walk
+
+    def generate_random_walk_bounce(self, start_node, min_length=30, max_length=50, constraint_label=None, sharp_turn_weight=0.0):
+        """
+        Random walk with bounce logic for region-constrained generation.
+
+        Same as ``generate_random_walk`` but when the walk reaches the
+        boundary of a constrained region, it **bounces** instead of stopping:
+
+        1. Try forward / shallow turns (normal)
+        2. If stuck → allow sharp turns (±120°) at full weight
+        3. If still stuck → allow backtrack (180°)
+        4. Only stops if truly isolated (no neighbor at all in the region)
+
+        This maximises walk length inside small regions.
+        """
+        if start_node not in self.graph:
+            return []
+
+        length = random.randint(min_length, max_length)
+        walk = [start_node]
+        current_node = start_node
+        previous_node = None
+
+        for _ in range(length - 1):
+            neighbors = list(self.graph.neighbors(current_node))
+
+            # Filter to constraint label
+            if constraint_label is not None:
+                neighbors = [
+                    n for n in neighbors
+                    if self.graph.nodes[n].get('label') == constraint_label
+                ]
+
+            if previous_node is not None:
+                c_curr = self.graph.nodes[current_node]['c']
+                r_curr = self.graph.nodes[current_node]['r']
+                c_prev = self.graph.nodes[previous_node]['c']
+                r_prev = self.graph.nodes[previous_node]['r']
+
+                cw_neighbors = self._get_neighbors(c_curr, r_curr)
+
+                try:
+                    prev_idx = cw_neighbors.index((c_prev, r_prev))
+                except ValueError:
+                    break
+
+                sharp_left_idx = (prev_idx - 1) % 6
+                sharp_right_idx = (prev_idx + 1) % 6
+
+                # --- Phase 1: forward + shallow turns (normal) ---
+                valid_directional_neighbors = []
+                weights = []
+
+                for i, (nc, nr) in enumerate(cw_neighbors):
+                    if i == prev_idx:
+                        continue
+                    n = self.grid_nodes.get((nc, nr))
+                    if n is None or n not in neighbors:
+                        continue
+                    if i == sharp_left_idx or i == sharp_right_idx:
+                        if sharp_turn_weight > 0.0:
+                            valid_directional_neighbors.append(n)
+                            weights.append(sharp_turn_weight)
+                    else:
+                        valid_directional_neighbors.append(n)
+                        weights.append(1.0)
+
+                # --- Phase 2: BOUNCE — sharp turns at full weight ---
+                if not valid_directional_neighbors:
+                    for i, (nc, nr) in enumerate(cw_neighbors):
+                        if i == prev_idx:
+                            continue
+                        n = self.grid_nodes.get((nc, nr))
+                        if n is None or n not in neighbors:
+                            continue
+                        valid_directional_neighbors.append(n)
+                        weights.append(1.0)
+
+                # --- Phase 3: BACKTRACK — allow 180° as last resort ---
+                if not valid_directional_neighbors:
+                    back_pos = cw_neighbors[prev_idx]
+                    n = self.grid_nodes.get(back_pos)
+                    if n is not None and n in neighbors:
+                        valid_directional_neighbors.append(n)
+                        weights.append(1.0)
+
+                # Truly stuck (isolated) — stop
+                if not valid_directional_neighbors:
+                    break
+
+                next_node = random.choices(valid_directional_neighbors, weights=weights, k=1)[0]
+            else:
+                if not neighbors:
+                    break
+                next_node = random.choice(neighbors)
+
+            walk.append(next_node)
+            previous_node = current_node
+            current_node = next_node
+
         return walk

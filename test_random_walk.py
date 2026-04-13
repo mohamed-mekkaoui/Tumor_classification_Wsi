@@ -1,8 +1,9 @@
+import os
 import random
 from wsi_graph import WSIHexGraph
 
 def test_walks():
-    wsi_path = "/Volumes/T7 - APFS/Loménie_Download/One_By_One/IA NICE ADK_ 216 G_M_10_131031.svs"
+    wsi_path = os.path.join(os.path.dirname(__file__), "../DATA/IA NICE ADK_ 216 G_M_10_131031.svs")
     print("Building WSI Hex Graph on a 40x40 sample region...")
     graph_builder = WSIHexGraph(wsi_path, patch_size=224, start_col=200, start_row=150, max_cols=40, max_rows=40)
     graph_builder.build_graph()
